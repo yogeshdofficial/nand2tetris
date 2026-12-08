@@ -18,7 +18,9 @@ import argparse
 import concurrent.futures as cf
 import difflib
 import itertools
+import hashlib
 import json
+import threading
 import os
 import random
 import re
@@ -255,6 +257,7 @@ class Bench:
         self.row = 0
         self.program_dir = Path(program_dir) if program_dir else Path(".")
         self.probes = dict(PROBES, **(probes or {}))
+        self.core = getattr(dut, "n2t_dut", dut)       # the real chip (inside the wrapper, if any)
         self.errors: list[str] = []
         self.cur: dict[str, int] = {}       # last value written to each input pin
         self.phase = "tock"
@@ -292,10 +295,10 @@ class Bench:
         if base == "RAM" and is_probe and idx is not None:
             for lo, hi, path in RAM_MAP:
                 if lo <= idx < hi:
-                    return _resolve(self.dut, path, idx - lo)
+                    return _resolve(self.core, path, idx - lo)
             raise IndexError(f"RAM[{idx}] outside the Hack memory map")
         if base in self.probes and (is_probe or not hasattr(self.dut, base)):
-            return _resolve(self.dut, self.probes[base], idx)
+            return _resolve(self.core, self.probes[base], idx)
         return pin(self.dut, base)
 
     @staticmethod
@@ -341,7 +344,21 @@ class Bench:
         self._snap = {}
 
     async def ticktock(self, n: int = 1):
-        for _ in range(self.cap(n)):
+        n = self.cap(n)
+        if n >= 64 and hasattr(self.dut, "n2t_go"):
+            # run_tests.py wrapped the chip in a tiny Verilog top that can generate `n` clock cycles
+            # by itself: one cocotb wake-up instead of ~3 per cycle (the dominant cost in cocotb).
+            clk = pin(self.dut, CLOCK_PORT)
+            clk.value = 0
+            self.dut.n2t_n.value = n
+            await Timer(SETTLE_NS, unit="ns")
+            self.dut.n2t_go.value = 1
+            await Timer(2 * n * SETTLE_NS + SETTLE_NS, unit="ns")
+            self.dut.n2t_go.value = 0
+            await Timer(SETTLE_NS, unit="ns")
+            self.phase, self._snap = "tock", {}
+            return
+        for _ in range(n):
             await self.tick(snapshot=False)
             await self.tock()
 
@@ -357,7 +374,7 @@ class Bench:
         words = read_program(path)
         rom = self.probes["ROM32K"]
         for i, w in enumerate(words):
-            _resolve(self.dut, rom, i).value = w
+            _resolve(self.core, rom, i).value = w
 
     def _ctx(self) -> str:
         """Inputs at the time of the failing row, formatted like the .tst columns."""
@@ -1213,7 +1230,7 @@ CONFIG_TEMPLATE = '''# n2t.toml - everything here is optional; auto-discovery co
 
 # rtl = ["1_logic_gates", "2_arithmetic"]   # default: scan the whole folder
 # exclude = ["old/", "scratch"]             # regexes on the file path
-# sim = "icarus"                            # or "verilator"
+# sim = "icarus"
 # timeout = 300                             # seconds per test
 
 # [modules]               # Hack chip name -> your module name
@@ -1410,6 +1427,8 @@ class Plan:
     secs: float = 0.0
     log: str = ""
     sv_top: str = ""
+    fast: bool = False                  # long clocked test -> use the self-clocking wrapper
+    cached: bool = False                # passed before with identical inputs -> not re-run
 
 
 ASM_FILES: list[Path] = []
@@ -1494,6 +1513,9 @@ def make_plan(t: TestFile, proj: Project, cfg: dict, cache: dict) -> Plan:
     if cfg.get("ram_map"):
         env["N2T_RAM_MAP"] = json.dumps(cfg["ram_map"])
     p.env = env
+    if t.clocked or t.top in ("Computer", "CPU"):
+        src = t.path.read_text(errors="replace")
+        p.fast = any(int(n) >= 1000 for n in re.findall(r"ticktock\((\d+)\)", src))
     return p
 
 
@@ -1510,6 +1532,24 @@ if cocotb is not None:
 # --------------------------------------------------------------------------- #
 # Worker: build + one test module, in its own process (so it can be killed)
 # --------------------------------------------------------------------------- #
+def make_wrapper(mod: str, ports: list, clk: str) -> str:
+    """Verilog top that wraps `mod` and can free-run N clock cycles on its own (see Bench.ticktock)."""
+    decl, conn = [], []
+    for n, d, w in ports:
+        rng = f"[{w - 1}:0] " if w and w > 1 else ""
+        decl.append(f"    {d} wire {rng}{n}")
+        conn.append(f".{n}({'n2t_clk_i' if n == clk else n})")
+    decl += ["    input wire n2t_go", "    input wire [31:0] n2t_n"]
+    return ("`timescale 1ns/1ps\nmodule n2t_top (\n" + ",\n".join(decl) + "\n);\n"
+            "  reg n2t_gen = 0, n2t_auto = 0;\n"
+            f"  wire n2t_clk_i = n2t_auto ? n2t_gen : {clk};\n"
+            f"  {mod} n2t_dut ({', '.join(conn)});\n"
+            "  always @(posedge n2t_go) begin\n"
+            f"    n2t_gen = {clk}; n2t_auto = 1;\n"
+            "    repeat (n2t_n) begin #1 n2t_gen = 1; #1 n2t_gen = 0; end\n"
+            "    n2t_auto = 0;\n  end\nendmodule\n")
+
+
 def worker(jobfile: str) -> int:
     job = json.loads(Path(jobfile).read_text())
     out: dict = {"phase": "build", "ok": False, "tests": []}
@@ -1527,12 +1567,18 @@ def worker(jobfile: str) -> int:
     os.environ.update(job["env"])
     runner = get_runner(job["sim"])
     bdir = Path(job["build_dir"])
+    sources, top = [Path(s) for s in job["sources"]], job["top"]
+    if job.get("wrap"):                                   # long-running clocked test: fast clock
+        w = bdir / "n2t_top.sv"
+        w.write_text(make_wrapper(job["top"], job["wrap"]["ports"], job["wrap"]["clk"]))
+        sources.append(w)
+        top = "n2t_top"
     try:
-        runner.build(sources=[Path(s) for s in job["sources"]],
+        runner.build(sources=sources,
                      includes=[Path(i) for i in job["incdirs"]],
-                     hdl_toplevel=job["top"], build_dir=bdir, always=True,
+                     hdl_toplevel=top, build_dir=bdir, always=True,
                      waves=job["waves"], timescale=("1ns", "1ps"),
-                     build_args=["-g2012"] if job["sim"] == "icarus" else [])
+                     build_args=["-g2012"])
     except BaseException as e:                            # noqa: BLE001
         out["error"] = f"{type(e).__name__}: {e}"
         save()
@@ -1542,7 +1588,7 @@ def worker(jobfile: str) -> int:
     save()
     xml = bdir / "results.xml"
     try:
-        runner.test(hdl_toplevel=job["top"], test_module=job["module"], test_dir=job["test_dir"],
+        runner.test(hdl_toplevel=top, test_module=job["module"], test_dir=job["test_dir"],
                     build_dir=bdir, results_xml=str(xml), waves=job["waves"],
                     timescale=("1ns", "1ps"), extra_env=job["env"])
     except BaseException as e:                            # noqa: BLE001
@@ -1629,8 +1675,14 @@ def run_job(plan: Plan, args, incdirs: list[Path]) -> Plan:
         if k in os.environ:
             env[k] = os.environ[k]
     env["N2T_MAX_SHOWN"] = str(args.rows)
+    wrap = None
+    if plan.fast and args.sim == "icarus":
+        pm = json.loads(env.get("N2T_PIN_MAP", "{}"))
+        ports = [(q.name, q.direction, q.width) for q in plan.module.ports]
+        if ports and all(d in ("input", "output") and w for _, d, w in ports):
+            wrap = {"ports": ports, "clk": pm.get("clk", "clk")}
     jobf.write_text(json.dumps({
-        "sim": args.sim, "top": plan.module.name, "sources": [str(s) for s in plan.sources],
+        "wrap": wrap, "sim": args.sim, "top": plan.module.name, "sources": [str(s) for s in plan.sources],
         "incdirs": [str(i) for i in incdirs], "build_dir": str(bdir), "module": t.module,
         "test_dir": str(t.path.parent), "env": env, "waves": args.waves, "result": str(resf)}))
     kw = {"start_new_session": True} if os.name != "nt" else \
@@ -1762,8 +1814,64 @@ def run_sv(plan: Plan, args, incdirs: list[Path]) -> Plan:
         ACTIVE.pop(jid, None)
 
 
+_CACHE_LOCK = threading.Lock()
+_ENV_KEYS = ("HACK_MAX_REPEAT", "HACK_RAM_KBD", "N2T_SEED", "N2T_RANDOM", "N2T_STEPS", "N2T_FULL")
+
+
+def cache_key(plan: Plan, args) -> str:
+    """Hash of everything that can change a result: runner, test + data files, RTL sources, settings."""
+    h = hashlib.sha256()
+    h.update(Path(__file__).read_bytes())
+    if plan.test.sv or plan.test.path.suffix != ".py":
+        h.update(plan.test.path.read_bytes())
+    tdir = plan.test.path.parent
+    for f in sorted(tdir.rglob("*")) if (not plan.test.is_model and not plan.test.sv and tdir != HERE) else []:
+        if f.is_file() and f.suffix not in (".pyc", ".xml", ".log") and "__pycache__" not in f.parts:
+            h.update(f.as_posix().encode() + f.read_bytes())
+    for s in sorted(set(plan.sources)):
+        h.update(s.as_posix().encode() + s.read_bytes())
+    for v in plan.env.values():                           # e.g. your Mult.asm / Fill.asm
+        for part in re.findall(r"[^\"{},:\s]+\.(?:asm|hack|tst|cmp)", str(v)):
+            q = Path(part)
+            if q.is_file():
+                h.update(q.read_bytes())
+    h.update(json.dumps([plan.env, {k: os.environ.get(k) for k in _ENV_KEYS}, args.sim,
+                         plan.sv_top, plan.module.name if plan.module else ""], sort_keys=True).encode())
+    return h.hexdigest()[:20]
+
+
+def _cache_io(path: Path, update: tuple[str, str] | None = None) -> dict:
+    with _CACHE_LOCK:
+        try:
+            data = json.loads(path.read_text())
+        except Exception:                                 # noqa: BLE001
+            data = {}
+        if update:
+            data[update[0]] = update[1]
+            try:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(json.dumps(data))
+            except OSError:
+                pass
+        return data
+
+
 def execute(plan: Plan, args, incdirs: list[Path]) -> Plan:
-    return run_sv(plan, args, incdirs) if plan.sv_top else run_job(plan, args, incdirs)
+    use = not getattr(args, "fresh", False) and not args.waves
+    key = stem = None
+    cpath = args.build_dir / "cache.json"
+    if use:
+        try:
+            key, stem = cache_key(plan, args), plan.test.stem + ("@sv" if plan.sv_top else "")
+            if _cache_io(cpath).get(stem) == key:
+                plan.status, plan.detail, plan.secs, plan.cached = "PASS", "", 0.0, True
+                return plan
+        except OSError:
+            key = None
+    run_sv(plan, args, incdirs) if plan.sv_top else run_job(plan, args, incdirs)
+    if key and plan.status == "PASS":
+        _cache_io(cpath, (stem, key))
+    return plan
 
 
 # --------------------------------------------------------------------------- #
@@ -1850,11 +1958,18 @@ class Group:
         return f"{m.name} {rel(m.file)}:{m.line}" if m else ""
 
 
+CANON = ("Not And Or Xor Mux DMux Not16 And16 Or16 Mux16 Or8Way Mux4Way16 Mux8Way16 DMux4Way DMux8Way "
+         "HalfAdder FullAdder Add16 Inc16 ALU Bit Register RAM8 RAM64 RAM512 RAM4K RAM16K PC "
+         "Mult FillAutomatic Fill Memory CPU Computer").split()
+
+
 def make_groups(plans: list[Plan]) -> list[Group]:
     by: dict[tuple, list[Plan]] = {}
     for p in plans:
         by.setdefault((p.test.project, p.test.top), []).append(p)
-    return [Group(k[0], k[1], v) for k, v in by.items()]
+    gs = [Group(k[0], k[1], v) for k, v in by.items()]
+    order = {c: i for i, c in enumerate(CANON)}
+    return sorted(gs, key=lambda g: (g.project.split("/")[0], order.get(g.label, 999), g.label.lower()))
 
 
 def clip(term: Term, ln: str, pad: int = 6) -> str:
@@ -1862,11 +1977,23 @@ def clip(term: Term, ln: str, pad: int = 6) -> str:
     return ln if len(ln) <= lim else ln[: lim - 1] + ("…" if term.uni else "~")
 
 
+def wrapped(term: Term, ln: str, prefix: str, indent: int = 2, first_room: int | None = None) -> list[str]:
+    """Wrap one message to the terminal width (never clip) -> list of printable lines."""
+    import textwrap
+    room = max(30, term.width - len(re.sub(r"\x1b\[[0-9;]*m", "", prefix)) - indent - 1)
+    parts = textwrap.wrap(ln, first_room or room, break_long_words=True, break_on_hyphens=False,
+                          subsequent_indent="  ", replace_whitespace=False) or [""]
+    if first_room and len(parts) > 1:                 # re-wrap the rest at full width
+        rest = textwrap.wrap(" ".join(parts[1:]), room, subsequent_indent="  ") or []
+        parts = parts[:1] + rest
+    return parts
+
+
 def pretty_line(term: Term, ln: str) -> str:
     ln = ln.replace("  ->  ", f" {term.arrow} ").replace("inputs: ", "")
     if len(ln) > term.width - 6:                      # long binary words -> hex so got/want stay visible
         ln = re.sub(r"\b[01]{16}\b", lambda m: f"0x{int(m.group(0), 2):04x}", ln)
-    return term.paint(clip(term, ln))
+    return term.paint(ln)
 
 
 def chip_row(term: Term, g: Group, status: str | None = None) -> str:
@@ -1877,14 +2004,22 @@ def chip_row(term: Term, g: Group, status: str | None = None) -> str:
     if m and st != "WIP":
         mod, info = m.name, f"{rel(m.file)}:{m.line}"
     elif m:
-        mod, info = m.name, f"{g.plans[0].detail}  {rel(m.file)}:{m.line}" if g.plans else ""
+        mod, info = m.name, g.plans[0].detail.splitlines()[0] if g.plans else ""
     else:
         mod, info = "-", (g.plans[0].detail.splitlines() or [""])[0] if g.plans else ""
     if len(info) > room:
         info = "…" + info[-(room - 1):] if st != "WIP" else info[: room - 1] + "…"
-    secs = f"{g.secs:5.1f}s" if g.secs and not status else ""
-    return (f" {term.badge(st)} {term.bold(f'{g.label[:14]:<14}')} {term.dim(f'{mod[:18]:<18}')} "
-            f"{term.dim(f'{info:<{room}}')} {term.dim(secs)}")
+    cached = bool(g.plans) and all(q.cached for q in g.plans) and not status
+    secs = "cached" if cached else (f"{g.secs:5.1f}s" if g.secs and not status else "")
+    tcol = "90" if (not g.secs or cached) else ("32" if g.secs < 3 else ("33" if g.secs < 15 else "31;1"))
+    shown = f"{info:<{room}}"
+    if st != "WIP" and ":" in info:                       # dim directory, brighter file name
+        d, _, f = shown.rpartition("/")
+        shown = term.dim(d + "/" if d else "") + term.c("37", f) if d else term.c("37", shown)
+    else:
+        shown = term.c("33" if st == "WIP" else "90", shown)
+    return (f" {term.badge(st)} {term.c('1;97', f'{g.label[:14]:<14}')} {term.c('36', f'{mod[:18]:<18}')} "
+            f"{shown} {term.c(tcol, secs)}")
 
 
 def print_failure(term: Term, g: Group, verbose: bool) -> None:
@@ -1914,12 +2049,18 @@ def print_failure(term: Term, g: Group, verbose: bool) -> None:
         lines = p.detail.splitlines()
         head = term.c("31;1", p.status) + term.dim(tag)
         if lines:
-            print(bar + head + "  " + term.paint(clip(term, lines[0], 22 + len(tag))))
+            hw = len(p.status) + len(tag) + 2
+            w = wrapped(term, lines[0], bar, 0, max(30, term.width - 11 - hw))
+            print(bar + head + "  " + term.paint(w[0]))
+            for extra in w[1:]:
+                print(bar + "  " + term.paint(extra))
             lines = lines[1:]
         else:
             print(bar + head)
         for ln in lines:
-            print(bar + "  " + pretty_line(term, ln))
+            ln = pretty_line(term, ln)
+            for k, seg in enumerate(wrapped(term, ln, bar)):
+                print(bar + "  " + ("  " if k else "") + seg)
         if verbose:
             for n in p.notes:
                 print(bar + term.dim("note: " + n))
@@ -1966,7 +2107,8 @@ def report(term: Term, groups: list[Group], elapsed: float, args, nfiles: int) -
             ("90", term.bars[3], W - g_ - r_ - y_)) if k)
         col = "32;1" if npass == n else ("31;1" if nbad else "0")
         name = PROJECT_NAMES.get(proj, "")
-        print(f" {term.bold(proj)}  {name:<17} {bar}  {term.c(col, f'{npass}/{n}'.ljust(5))}"
+        pc = "32;1" if npass == n else ("31;1" if nbad else ("33" if nwip else "90"))
+        print(f" {term.c(pc, proj)}  {term.c('1', f'{name:<17}')} {bar}  {term.c(col, f'{npass}/{n}'.ljust(5))}"
               + term.dim(f" {nbad} failing" if nbad else (f" {nwip} wip" if nwip else "")))
         if ntodo and (args.verbose or ntodo < n):
             todo = [g.label for g in gs if g.status == "TODO"]
@@ -1986,6 +2128,7 @@ def report(term: Term, groups: list[Group], elapsed: float, args, nfiles: int) -
     ran = sum(p.status in ("PASS",) or p.status in FAILING for p in plans)
     nmodel = sum(p.test.is_model and (p.status == "PASS" or p.status in FAILING) for p in plans)
     nsv = sum(p.test.sv and (p.status == "PASS" or p.status in FAILING) for p in plans)
+    ncached = sum(g.plans[0].cached for g in groups if g.plans and all(q.cached for q in g.plans))
     print("\n" + term.rule())
     parts = []
     if nfail:
@@ -1998,7 +2141,8 @@ def report(term: Term, groups: list[Group], elapsed: float, args, nfiles: int) -
     head = term.badge("FAIL" if nfail else "PASS")
     print(f" {head} " + term.dim(f" {term.dot} ").join(parts)
           + term.dim(f"    {ran - nmodel - nsv} official + {nmodel} model"
-                       + (f" + {nsv} sv" if nsv else "") + f" checks {term.dot} {elapsed:.1f}s"))
+                       + (f" + {nsv} sv" if nsv else "") + f" checks {term.dot} {elapsed:.1f}s"
+                       + (f" {term.dot} {ncached} cached" if ncached else "")))
     if nfail:
         print(term.dim("   re-run only failures: python run_tests.py -f"))
     if cnt["PASS"] + nfail + cnt["WIP"] == 0:
@@ -2084,7 +2228,7 @@ def doctor(args, cfg_warn: str | None) -> int:
     except Exception:                                     # noqa: BLE001
         print("cocotb   NOT INSTALLED   ->  pip install \"cocotb>=2\"")
         ok = False
-    for s, exes in {"icarus": ["iverilog", "vvp"], "verilator": ["verilator"]}.items():
+    for s, exes in {"icarus": ["iverilog", "vvp"]}.items():
         found = [shutil.which(e) for e in exes]
         print(f"{s:<8} {'ok' if all(found) else 'missing'}"
               + ("   (optional)" if s != args.sim and not all(found) else ""))
@@ -2134,8 +2278,10 @@ shows up in the output if it finds a problem the official test missed. --quick s
     ap.add_argument("--rtl", nargs="*", type=Path, help="RTL files/folders (default: auto)")
     ap.add_argument("--tests", type=Path, default=HERE / "tests")
     ap.add_argument("--config", type=Path, default=HERE / "n2t.toml")
-    ap.add_argument("--sim", default=None, help="icarus (default) | verilator")
-    ap.add_argument("-j", "--jobs", type=int, default=0, help="parallel tests (default: auto)")
+    ap.add_argument("--fresh", "--no-cache", dest="fresh", action="store_true",
+                    help="re-run everything (by default chips whose files did not change and passed are skipped)")
+    ap.add_argument("--sim", default=None, help="simulator (icarus)")
+    ap.add_argument("-j", "--jobs", type=int, default=0, help="parallel tests (default: CPUs-1, max 8)")
     ap.add_argument("--timeout", type=float, default=None, help="seconds per test (default 300)")
     ap.add_argument("-x", "--fail-fast", action="store_true")
     ap.add_argument("-v", "--verbose", action="store_true", help="more rows, notes, TODO list")
@@ -2170,7 +2316,7 @@ def one_pass(args, term: Term, only_files: set[Path] | None = None) -> int:
         print(term.c("33", "warning: " + cfg_warn))
     args.sim = args.sim or cfg.get("sim", os.environ.get("SIM", "icarus"))
     args.timeout = args.timeout or float(cfg.get("timeout", 300))
-    args.rows = 12 if args.verbose else 3
+    args.rows = (60 if args.verbose else 8)
 
     roots = args.rtl or [HERE / r for r in cfg.get("rtl", [])] or [HERE]
     missing = [r for r in roots if not Path(r).exists()]
@@ -2230,7 +2376,6 @@ def one_pass(args, term: Term, only_files: set[Path] | None = None) -> int:
         plans = [p for p in plans if p.test.path in only_files or not p.sources or
                  any(s in only_files for s in p.sources)]
     groups = make_groups(plans)
-    groups.sort(key=lambda g: (g.project, tests.index(g.plans[0].test)))
 
     if args.list:
         print(term.rule(f"{len(files)} RTL file(s), {sum(len(v) for v in proj.modules.values())} module(s)"))
@@ -2280,20 +2425,31 @@ def one_pass(args, term: Term, only_files: set[Path] | None = None) -> int:
             print(chip_row(term, g))
         return True
 
+    ptr = 0
+
+    def flush() -> bool:
+        """Print finished chips in canonical order (a slow chip only delays the ones after it)."""
+        nonlocal ptr
+        shown = False
+        while ptr < len(groups) and not groups[ptr].pending:
+            shown |= maybe_print(groups[ptr])
+            ptr += 1
+        return shown
+
     stop = False
-    for g in groups:
-        maybe_print(g)                                    # pre-flight verdicts
+    flush()                                               # pre-flight verdicts
     ex = cf.ThreadPoolExecutor(max_workers=max(1, args.jobs))
-    futs = {ex.submit(execute, p, args, proj_tb.incdirs): p for p in to_run}
-    gof = {id(p): g for g in groups for p in g.plans}
+    futs = {ex.submit(execute, p, args, proj_tb.incdirs): p
+            for p in sorted(to_run, key=lambda q: not q.fast)}      # slowest first -> shorter wall time
     pending, done_n = set(futs), 0
     try:
         while pending:
             done, pending = cf.wait(pending, timeout=0.12, return_when=cf.FIRST_COMPLETED)
             for fu in done:
                 done_n += 1
-                p = fu.result()
-                if maybe_print(gof[id(p)]) and args.fail_fast and gof[id(p)].status in FAILING:
+                fu.result()
+                flush()
+                if args.fail_fast and any(g.status in FAILING for g in groups[:ptr]):
                     stop = True
             if stop:
                 print(term.c("33", "stopping at first failure (-x)"))
@@ -2307,6 +2463,10 @@ def one_pass(args, term: Term, only_files: set[Path] | None = None) -> int:
         print(term.c("33", "interrupted"))
     finally:
         live.clear()
+        ptr = len(groups) if not stop else ptr
+        if not stop:
+            for g in groups:
+                maybe_print(g)
         for q in futs:
             q.cancel()
         for pr in list(RUNNING):
@@ -2350,7 +2510,8 @@ def watch_loop(args, term: Term) -> int:
 
     before = snap()
     one_pass(args, term)
-    print(term.dim("\nwatching for changes - Ctrl+C to quit"))
+    print(term.dim(f"\n{time.strftime('%H:%M:%S')}  watching - save a .sv/.v/test file to re-run "
+                   "only what changed, Ctrl+C to quit"))
     try:
         while True:
             time.sleep(0.5)
@@ -2362,9 +2523,14 @@ def watch_loop(args, term: Term) -> int:
             before = snap()
             core = {f for f in changed if f == Path(__file__).resolve() or f == args.config}
             print("\033[2J\033[H" if term.color else "\n" + "-" * 60)
-            print(term.dim("changed: " + ", ".join(sorted(rel(f) for f in changed)[:5])))
+            names = sorted(rel(f) for f in changed)
+            print(term.dim(f"{time.strftime('%H:%M:%S')}  changed: " + ", ".join(names[:4])
+                           + (f" +{len(names) - 4} more" if len(names) > 4 else "")
+                           + ("  (full re-run)" if core else "")))
+            t0 = time.time()
             one_pass(args, term, None if core else changed)
-            print(term.dim("\nwatching for changes - Ctrl+C to quit"))
+            print(term.dim(f"\n{time.strftime('%H:%M:%S')}  done in {time.time() - t0:.1f}s - "
+                           "watching for changes (save a file to re-run, Ctrl+C to quit)"))
     except KeyboardInterrupt:
         print()
         return 0
@@ -2400,7 +2566,8 @@ def main() -> int:
               f"{sum(t.is_model for t in tests)} model in {rel(args.tests)}")
         return rc
     if not args.jobs:
-        args.jobs = max(1, min(4, os.cpu_count() or 2))
+        n = os.cpu_count() or 2
+        args.jobs = max(1, min(8, n - 1 if n >= 4 else n))      # leave one core free on bigger machines
     try:
         return watch_loop(args, term) if args.watch else one_pass(args, term)
     except KeyboardInterrupt:

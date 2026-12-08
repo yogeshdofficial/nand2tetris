@@ -1,35 +1,9 @@
 {
   "version": "2.0.0",
   "tasks": [
-    {
-      "label": "N2T: test all",
-      "type": "shell",
-      "command": "python run_tests.py",
-      "group": "test",
-      "problemMatcher": []
-    },
-    {
-      "label": "N2T: watch",
-      "type": "shell",
-      "command": "python run_tests.py --watch",
-      "isBackground": true,
-      "problemMatcher": []
-    },
-    {
-      "label": "N2T: test current file's chip",
-      "type": "shell",
-      "command": "python run_tests.py ${fileBasenameNoExtension}",
-      "group": {
-        "kind": "test",
-        "isDefault": true
-      },
-      "problemMatcher": []
-    },
-    {
-      "label": "N2T: doctor",
-      "type": "shell",
-      "command": "python run_tests.py --doctor",
-      "problemMatcher": []
-    }
+    { "label": "N2T: test all", "type": "shell", "command": "python run_tests.py", "group": "test", "problemMatcher": [] },
+    { "label": "N2T: watch", "type": "shell", "command": "python run_tests.py --watch", "isBackground": true, "problemMatcher": [] },
+    { "label": "N2T: test current file's chip", "type": "shell", "command": "python run_tests.py ${fileBasenameNoExtension}", "group": { "kind": "test", "isDefault": true }, "problemMatcher": [] },
+    { "label": "N2T: doctor", "type": "shell", "command": "python run_tests.py --doctor", "problemMatcher": [] }
   ]
 }

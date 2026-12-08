@@ -19,7 +19,7 @@ Files: `run_tests.py` (everything: runner, discovery, test runtime) and `tests/`
 | `--sv` | also run your own SystemVerilog testbenches (`tests/test_*.sv`, `*_tb.sv`); a testbench fails if it prints error/assert/fail lines or exits non-zero |
 
 ## Output
-One aligned row per chip as it finishes (colored status badge, module, file, time), then per-project bars. Failures print immediately with the failing rows (inputs, got, want);
+One aligned row per chip, in course order (Not, And, Or ...) (status badge, module, file, time), then per-project bars. Failures print immediately with the failing rows (inputs, got, want);
 everything else is in the final project bars. Statuses: PASS, FAIL, BUILD-FAIL, PIN-ERROR, TIMEOUT,
 WIP (empty module or `// n2t: wip` in the file), TODO (no module yet). WIP/TODO never fail the run
 (`--strict` makes them). Exit code 0 = no failures; `--junit f.xml`, `--json f.json` for CI.
@@ -46,8 +46,17 @@ bug the official test missed (or, when both fail, one dim line). `--quick` skips
 - Sequential chips need a rising-edge `clk` port; the official tests expect state to start at 0 (`initial q = 0;`).
 - RAM/CPU/Computer tests peek at internals; defaults `cpu.a_reg`, `cpu.d_reg`, `cpu.pc_reg`,
   `memory.ram16k.mem[i]`, `memory.screen.mem[i]`, `rom.mem[i]` -> change under `[probes]`.
-- A hung simulation (combinational loop) is killed after 300 s (`--timeout`). FillAutomatic alone takes ~60 s;
+- A hung simulation (combinational loop) is killed after 300 s (`--timeout`). FillAutomatic takes ~13 s;
   `--max-repeat 2000` caps long loops for quick iterations (that test will then fail by design).
 - `tests/_dev/` (optional): `chips.v` reference chips used by `--new` and to self-test the suite
   (`HACK_RAM_KBD=kbd python run_tests.py --rtl tests/_dev`), `tst2cocotb.py` converts more `.tst` files.
 - Colors: automatic; `--no-color` / `NO_COLOR=1` off, `FORCE_COLOR=1` on.
+
+## Speed, watch & errors
+- Long clocked tests (Fill, Mult) use a self-clocking wrapper: ~5x faster (Fill ≈13 s, whole suite ≈35 s).
+- `-w` watch mode: re-runs only what changed, timestamps, clears screen.
+- Errors are wrapped, never cut off (8 rows by default, `-v` for 60); log path always shown.
+
+- Result cache: a chip that passed and whose files (RTL it uses, test, `.asm`, settings, `run_tests.py`) did not change
+  is skipped and shown as `cached` (second run of the whole suite ≈ 0.1 s). `--fresh` forces a full re-run; failures are never cached.
+- Parallelism: `-j N` (default CPUs-1, max 8; 1 per core on small machines).
