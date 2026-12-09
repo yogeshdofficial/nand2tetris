@@ -1980,13 +1980,17 @@ def clip(term: Term, ln: str, pad: int = 6) -> str:
 def wrapped(term: Term, ln: str, prefix: str, indent: int = 2, first_room: int | None = None) -> list[str]:
     """Wrap one message to the terminal width (never clip) -> list of printable lines."""
     import textwrap
+    # keep "got X," / "want X" / "a=1" / "b:" glued to their values so a value never lands alone on a line
+    ln = re.sub(r"\b(got|want) ", lambda m: m.group(1) + "\u00a0", ln)
+    ln = re.sub(r"(\w+[:=]) (?=\S)", lambda m: m.group(1) + "\u00a0", ln)
+    ln = re.sub(r"(\w+) (→|->) ", lambda m: m.group(1) + "\u00a0" + m.group(2) + "\u00a0", ln)
     room = max(30, term.width - len(re.sub(r"\x1b\[[0-9;]*m", "", prefix)) - indent - 1)
     parts = textwrap.wrap(ln, first_room or room, break_long_words=True, break_on_hyphens=False,
                           subsequent_indent="  ", replace_whitespace=False) or [""]
     if first_room and len(parts) > 1:                 # re-wrap the rest at full width
         rest = textwrap.wrap(" ".join(parts[1:]), room, subsequent_indent="  ") or []
         parts = parts[:1] + rest
-    return parts
+    return [x.replace("\u00a0", " ") for x in parts]
 
 
 def pretty_line(term: Term, ln: str) -> str:
@@ -2067,11 +2071,18 @@ def print_failure(term: Term, g: Group, verbose: bool) -> None:
     if also_model is not None:
         m = re.search(r"(\d+) mismatch\(es\) in (\d+) checks", also_model.detail)
         print(bar + term.dim("model check fails too" + (f" ({m.group(1)} of {m.group(2)} vectors)" if m else "")
-                             + "  - fix the official one first, or see -v"))
+                             + "  (-v for details)"))
     logp = next((p.log for p in shown + ([also_model] if also_model else []) if p.log and
                  p.status != "PIN-ERROR"), "")
+    tf = next((p.test for p in shown if not p.test.is_model and not p.test.sv), None) or \
+        (shown[0].test if shown else None)
+    where = []
+    if tf is not None and not tf.is_model:
+        where.append(f"test: {rel(tf.path)}")
     if logp:
-        print(bar + term.dim(f"log: {logp}"))
+        where.append(f"log: {logp}")
+    if where:
+        print(bar + term.dim("   ".join(where)))
 
 
 def wrap(term: Term, toks: list[tuple[str, int]], indent: int) -> list[str]:
@@ -2103,7 +2114,7 @@ def report(term: Term, groups: list[Group], elapsed: float, args, nfiles: int) -
         g_, r_, y_ = (round(W * k / n) for k in (npass, nbad, nwip))
         g_ = min(g_, W); r_ = min(r_, W - g_); y_ = min(y_, W - g_ - r_)
         bar = "".join(term.c(c, ch * k) for c, ch, k in (
-            ("32", term.bars[0], g_), ("31", term.bars[1], r_), ("33", term.bars[2], y_),
+            ("32", term.bars[0], g_), ("31", term.bars[0], r_), ("33", term.bars[0], y_),
             ("90", term.bars[3], W - g_ - r_ - y_)) if k)
         col = "32;1" if npass == n else ("31;1" if nbad else "0")
         name = PROJECT_NAMES.get(proj, "")
@@ -2409,7 +2420,7 @@ def one_pass(args, term: Term, only_files: set[Path] | None = None) -> int:
     t0 = time.time()
     print(term.rule(f"n2t {term.dot} cocotb {cocotb.__version__ if cocotb else '?'} {term.dot} {args.sim}"))
     print(term.dim(f" {len(files)} RTL file(s) {term.dot} {len(groups)} chips {term.dot} "
-                   f"{len(to_run)} test runs {term.dot} {args.jobs} parallel\n"))
+                   f"{len(to_run)} test runs {term.dot} {min(args.jobs, len(to_run)) or 1} parallel\n"))
 
     live = Live(term, sys.stdout.isatty() and not args.verbose)
     printed: set[int] = set()
@@ -2540,6 +2551,12 @@ def main() -> int:
     args = parse_args()
     if args._job:
         return worker(args._job)
+    if os.name == "nt" and (os.environ.get("WT_SESSION") or os.environ.get("TERM_PROGRAM")):
+        for s in (sys.stdout, sys.stderr):                # modern Windows terminals / VS Code: real UTF-8
+            try:
+                s.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:                             # noqa: BLE001
+                pass
     term = Term((sys.stdout.isatty() or "FORCE_COLOR" in os.environ) and not args.no_color
                 and "NO_COLOR" not in os.environ)
     if args.clean:

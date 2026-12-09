@@ -1,5 +1,11 @@
 # nand2tetris + cocotb
 
+A zero-config test runner for **nand2tetris hardware projects 1-5 written in Verilog / SystemVerilog**.
+Works for anyone: it finds your chips by name (any file layout, snake_case or CamelCase, `_n2t` suffix for
+reserved words), runs the official `.tst/.cmp` tests converted to cocotb, adds exhaustive checks against
+Python reference models, and tells you exactly what is wrong (pins, widths, X outputs, got vs want).
+Works on Windows, macOS and Linux (`python run_tests.py`). Nothing to configure; `--init` writes an optional `n2t.toml`.
+
 Files: `run_tests.py` (everything: runner, discovery, test runtime) and `tests/` (the 40 official
 `.tst/.cmp` tests, projects 01-05). Drop both next to your `1_logic_gates/` etc.
 
