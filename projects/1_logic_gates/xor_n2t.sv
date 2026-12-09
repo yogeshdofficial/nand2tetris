@@ -1,3 +1,5 @@
+//TODO: More efficient gate can be builtusing only 4 NAND gates
+
 module xor_n2t (
     input  logic a,
     input  logic b,

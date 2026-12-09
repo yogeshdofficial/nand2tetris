@@ -35,7 +35,7 @@ module or_8_way (
         .b   (in[7]),
         .out (or_6_7)
     );
-    ;
+
     or_n2t
       or_0_1_2_3_gate (
         .a   (or_0_1),
